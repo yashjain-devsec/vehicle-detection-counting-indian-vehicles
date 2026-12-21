@@ -230,7 +230,7 @@ machine. TensorRT is not included in the Docker image.
 
 ## Performance
 
-Measured on an NVIDIA A100 40 GB with a 4K / 30 fps clip, YOLO26-M at `imgsz` 640, FP16:
+Measured on an NVIDIA RTX 4070 with a 4K / 30 fps clip, YOLO26-M at `imgsz` 640, FP16:
 
 - detection + tracking + counting: **~55 FPS**
 - end-to-end with 4K decode, drawing and video writing: ~10 FPS. At 4K, video I/O is the bottleneck, not

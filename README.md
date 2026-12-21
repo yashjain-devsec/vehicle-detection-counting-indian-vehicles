@@ -20,7 +20,6 @@ crosses a line; the line flashes and the per-class panel (top-left) updates.*
 - Outputs: annotated video, a CSV with one row per crossing, and a JSON summary
 - Live-stream friendly: auto-reconnect, clean shutdown on Ctrl-C / `docker stop`
 - Docker image with GPU support and a `docker compose` service
-- 34 unit tests for the counting logic, config handling, tracker output parsing and drawing
 
 ## How it works
 

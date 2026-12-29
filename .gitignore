@@ -13,6 +13,8 @@ runs/*
 *.mp4
 *.avi
 *.mkv
+*.mov
+*.MOV
 
 # python
 __pycache__/
@@ -26,3 +28,10 @@ venv/
 .vscode/
 .idea/
 .DS_Store
+
+# training images and labels
+datasets/
+
+# secrets
+.env
+.env.*

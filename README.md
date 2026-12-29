@@ -4,6 +4,8 @@ Real-time vehicle counting from video files, RTSP/HTTP streams or webcams.
 **YOLO26-M** detects vehicles, **ByteTrack** gives each one a persistent ID, and a line-crossing counter
 counts every vehicle **by class and by direction** when it crosses one or more user-defined lines.
 
+New to computer vision? Start with the [step-by-step guide](docs/IMPLEMENTATION_GUIDE.md).
+
 ![demo](docs/demo.jpg)
 
 *Two counting lines, one per carriageway. A vehicle gets a box only at the moment its counting point
@@ -18,7 +20,7 @@ crosses a line; the line flashes and the per-class panel (top-left) updates.*
 - Robust counting: jitter dead zone, finite line segments, one count per vehicle per line,
   majority-vote vehicle class
 - Outputs: annotated video, a CSV with one row per crossing, and a JSON summary
-- Live-stream friendly: auto-reconnect, clean shutdown on Ctrl-C / `docker stop`
+- Live-stream friendly: auto-reconnect, camera passwords kept out of logs and results, clean shutdown on Ctrl-C / `docker stop`
 - Docker image with GPU support and a `docker compose` service
 
 ## How it works
@@ -52,11 +54,13 @@ The green arrow drawn on each line points to its `in` side. Both names can be ch
 ## Project structure
 
 ```
-vehicle-counter/
+vehicle-detection-counting-indian-vehicles/
 ├── run.py                      # CLI entry point: video/stream → counts, video, CSV, JSON
 ├── export_trt.py               # export weights to a TensorRT engine
 ├── scripts/
-│   └── download_weights.py     # fetch official YOLO26 weights into weights/
+│   ├── download_weights.py     # fetch official YOLO26 weights into weights/
+│   ├── evaluate_counts.py      # compare the program's counts with a hand count
+│   └── finetune.py             # train on your own labelled images
 ├── vehicle_counter/
 │   ├── tracker.py              # YOLO26 + ByteTrack wrapper
 │   ├── line_counter.py         # line-crossing logic (pure numpy, no model dependency)
@@ -65,28 +69,42 @@ vehicle-counter/
 ├── configs/
 │   ├── default.yaml            # model, counting and line settings
 │   ├── bytetrack.yaml          # tracker settings
-│   └── example_two_carriageways.yaml
-├── tests/                      # pytest unit tests
-├── docs/demo.jpg
+│   ├── example_two_carriageways.yaml
+│   └── dataset_example.yaml    # template for fine-tuning data
+├── tests/                      # pytest tests
+├── .github/workflows/tests.yml # runs the tests on every push
+├── docs/                       # demo image and step-by-step guide
 ├── weights/                    # model weights (not committed)
 ├── input/                      # videos to process (not committed)
 ├── runs/                       # outputs (not committed)
 ├── Dockerfile
 ├── docker-compose.yml
+├── LICENSE
 └── requirements.txt
 ```
 
 ## Setup
 
-Requires Python 3.10+ and an NVIDIA GPU with CUDA for real-time speed (CPU works, slowly: use `--device cpu`).
+Requires Python 3.10+. The default settings expect an NVIDIA GPU with CUDA. On other machines, add `--device`:
+
+| Machine | Option | Speed (model + tracking, one 720p image) |
+|---|---|---|
+| NVIDIA GPU | none needed | see [Performance](#performance) |
+| Apple Silicon Mac | `--device mps` | about 21 FPS on an M4 |
+| No GPU | `--device cpu` | very slow: about 0.1 FPS with YOLO26-M, 1.6 FPS with YOLO26-N (same M4) |
+
+On a CPU, the small model helps (`python scripts/download_weights.py yolo26n.pt`, then
+`--weights weights/yolo26n.pt`), but it misses more vehicles: 10 found instead of 19 in the demo image.
 
 ```bash
-git clone <your-repo-url> vehicle-counter && cd vehicle-counter
+git clone https://github.com/yashjain-devsec/vehicle-detection-counting-indian-vehicles.git
+cd vehicle-detection-counting-indian-vehicles
 python -m venv .venv && source .venv/bin/activate
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126   # pick the build for your CUDA
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cu126   # NVIDIA: pick the build for your CUDA
+# on a Mac use this instead: pip install torch torchvision
 pip install -r requirements.txt
 python scripts/download_weights.py          # → weights/yolo26m.pt
-python -m pytest                            # 34 tests
+python -m pytest                            # 50 tests
 ```
 
 ## Usage
@@ -120,7 +138,7 @@ python run.py --source 0 --show
 | `--show` | live preview window (needs a display; `q` quits) |
 | `--weights`, `--device` | override the config's model weights / device |
 | `--max-frames` | stop after N frames |
-| `--reconnects` | reopen attempts when a live stream drops (default 5) |
+| `--reconnects` | reopen attempts in a row when a live stream drops (default 5); waits 1, 2, 4… s, up to 30 s |
 
 ### Outputs
 
@@ -134,6 +152,9 @@ For `--output runs/traffic.mp4`:
   ```
   `timestamp` is seconds into the video for files, and Unix time for live streams.
 - `runs/traffic.summary.json`: counts per line → direction → class, plus totals per direction
+
+For live streams, the start time is added to every name (`traffic-20261230-101500.events.csv`), so a restart
+never overwrites earlier results. Each file covers one run; add them up for a longer period.
 
 ## Configuration
 
@@ -165,6 +186,15 @@ lines:
     end: [0.95, 0.6]
     labels: {in: down, out: up}
 ```
+
+**What the model settings mean**
+
+| Setting | In simple words |
+|---|---|
+| `conf` | how sure the model must be (0–1) before a detection is kept |
+| `iou` | how much two boxes may overlap before they are treated as the same vehicle |
+| `imgsz` | size the frame is shrunk to before detection; smaller is faster but misses small vehicles |
+| `half` | use 16-bit instead of 32-bit numbers: faster, with almost no loss of accuracy |
 
 **Placing lines:** put a line across the lanes where vehicles are large and clearly separated, usually
 the lower-middle of the frame. Because the counting point is the centre of the lower half of the box, draw
@@ -212,6 +242,14 @@ To use custom weights without rebuilding, uncomment the `./weights` volume in `d
 
 ## Custom / fine-tuned model
 
+To train one, label your images, describe them in a copy of `configs/dataset_example.yaml`, and run:
+
+```bash
+python scripts/finetune.py --data configs/my_dataset.yaml     # → weights/vehicles_ft.pt
+```
+
+To use it:
+
 1. Put the model in `weights/`, e.g. `weights/vehicles_ft.pt`.
 2. In your config, set `model.weights: weights/vehicles_ft.pt` and `model.classes` to the model's class
    names (or `null` for all of them).
@@ -236,8 +274,25 @@ Measured on an NVIDIA RTX 4070 with a 4K / 30 fps clip, YOLO26-M at `imgsz` 640,
 - end-to-end with 4K decode, drawing and video writing: ~10 FPS. At 4K, video I/O is the bottleneck, not
   the model; with `OUTPUT=` (counts only) or lower-resolution streams, throughput approaches the model speed.
 
+## Accuracy
+
+| Clip | Conditions | Hand count | Program | Error |
+|---|---|---|---|---|
+| [Roboflow `vehicles.mp4`](https://media.roboflow.com/supervision/video-examples/vehicles.mp4), 21 s, 4K | motorway, daylight, light traffic | 10 | 10 | 0% |
+
+This is one short, easy clip, so it shows the counter works but **not** how it performs in dense or Indian
+traffic. To measure your own video, count the vehicles by hand and compare:
+
+```bash
+python run.py --source input/vehicles.mp4 --output runs/vehicles.mp4 \
+  --line "Left:0.15,0.6,0.46,0.6:down,up" --line "Right:0.51,0.6,0.9,0.6:down,up"
+python scripts/evaluate_counts.py runs/vehicles.summary.json --truth Left.down=7 Right.up=3
+```
+
 ## Limitations
 
+- The COCO model has no `auto-rickshaw` class, so on Indian roads they are missed or counted as another
+  vehicle until you fine-tune.
 - The COCO model has no `van` class: vans are usually detected as `truck` (sometimes `car`).
   Fine-tune on your own classes to fix this.
 - Counts depend on the line placement. Very congested traffic or heavy occlusion at the line can cause
@@ -251,10 +306,10 @@ python -m pytest -q
 ```
 
 They cover direction conventions, segment bounds, dead-zone jitter, count-once, fast vehicles that jump
-the line in one frame, class voting, multiple lines and tracks, stale-track purging, config parsing,
+the line in one frame, class voting, stream reconnects, password hiding, accuracy measurement, multiple lines and tracks, stale-track purging, config parsing,
 tracker output parsing and drawing. No GPU or model weights are needed.
 
 ## License
 
-This project uses [Ultralytics](https://github.com/ultralytics/ultralytics) (YOLO26, ByteTrack), which is
-licensed under **AGPL-3.0**. Check that license's terms before distributing or deploying this code.
+[AGPL-3.0](LICENSE), the same license as [Ultralytics](https://github.com/ultralytics/ultralytics) (YOLO26,
+ByteTrack), which this project uses. Check its terms before distributing or deploying this code.

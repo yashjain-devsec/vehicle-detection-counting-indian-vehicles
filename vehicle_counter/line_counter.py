@@ -183,6 +183,10 @@ class LineCrossingCounter:
         for tid in stale:
             del self._tracks[tid]
 
+    def reset_tracks(self):
+        """Forget every track but keep the counts. Call when the tracker restarts and will reuse its ids."""
+        self._tracks.clear()
+
     def track_class(self, track_id: int) -> int | None:
         state = self._tracks.get(track_id)
         return None if state is None else state.voted_class()

@@ -1,0 +1,15 @@
+# Template for fine-tuning on your own labelled images (see scripts/finetune.py).
+# Expected folders, with one .txt label file per image:
+#   datasets/indian_vehicles/images/train/a.jpg   datasets/indian_vehicles/labels/train/a.txt
+#   datasets/indian_vehicles/images/val/b.jpg     datasets/indian_vehicles/labels/val/b.txt
+# Each label line: class_number x_center y_center width height   (all 0-1, relative to the image size)
+path: datasets/indian_vehicles
+train: images/train
+val: images/val # keep these images out of train, they are the exam
+# Label EVERY vehicle of every class listed here: an unlabelled car teaches the model to ignore cars.
+names:
+  0: car
+  1: motorcycle
+  2: bus
+  3: truck
+  4: auto-rickshaw

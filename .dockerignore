@@ -6,3 +6,4 @@ docs/
 *.engine
 *.mp4
 .git/
+datasets/

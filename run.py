@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import re
 import shutil
 import signal
 import subprocess
@@ -29,6 +30,7 @@ from vehicle_counter.tracker import VehicleTracker
 
 FLASH_FRAMES = 6
 CROSSING_BOX_SECONDS = 0.5  # how long a crossing vehicle keeps its box
+MAX_RECONNECT_WAIT = 30.0  # seconds; the wait doubles after each failed attempt up to this
 
 
 def parse_args():
@@ -47,19 +49,59 @@ def parse_args():
     ap.add_argument("--max-frames", type=int, default=0, help="stop after N frames (0 = until the end)")
     ap.add_argument("--h264", action="store_true",
                     help="re-encode --output to H.264 with ffmpeg when done (plays in browsers)")
-    ap.add_argument("--reconnects", type=int, default=5, help="reopen attempts for dropped live streams")
+    ap.add_argument("--reconnects", type=int, default=5, help="reopen attempts in a row when a live stream drops")
     return ap.parse_args()
 
 
+def redact(source: str) -> str:
+    """Hide credentials in a stream URL, so the camera password never reaches logs or the summary file."""
+    if "://" not in source:
+        return source
+    source = re.sub(r"://.*@", "://***@", source)
+    return re.sub(r"((?:password|passwd|pwd|token)=)[^&]*", r"\1***", source, flags=re.IGNORECASE)
+
+
+def try_open(source: str):
+    """Open a source without failing; check ``isOpened()`` on the result."""
+    if source.isdigit():
+        return cv2.VideoCapture(int(source))
+    if "://" in source:
+        # naming the backend also stops OpenCV printing the full URL (with the password) when opening fails
+        return cv2.VideoCapture(source, cv2.CAP_FFMPEG)
+    return cv2.VideoCapture(source)
+
+
 def open_capture(source: str):
-    cap = cv2.VideoCapture(int(source) if source.isdigit() else source)
+    cap = try_open(source)
     if not cap.isOpened():
-        raise SystemExit(f"cannot open source {source!r}")
+        raise SystemExit(f"cannot open source {redact(source)!r}")
     return cap
 
 
-def is_live(source: str) -> bool:
-    return source.isdigit() or source.split("://")[0].lower() in ("rtsp", "rtmp", "http", "https", "udp")
+def is_live(source: str, frame_count: float = 0) -> bool:
+    """Webcams and stream URLs are live. A video file served over HTTP has a known length, so it is not."""
+    if source.isdigit():
+        return True
+    scheme = source.split("://")[0].lower()
+    if scheme in ("http", "https"):
+        return frame_count <= 0
+    return scheme in ("rtsp", "rtmp", "udp")
+
+
+def output_paths(output: str | None, events: str | None, stamp: str | None = None):
+    """-> (video or None, events CSV, summary JSON). ``stamp`` goes into every name so runs don't overwrite."""
+    def stamped(p: Path) -> Path:
+        return p.with_name(f"{p.stem}-{stamp}{p.suffix}") if stamp else p
+
+    video = stamped(Path(output)) if output else None
+    if events:
+        events_path = stamped(Path(events))
+    elif video:
+        events_path = video.with_suffix(".events.csv")
+    else:
+        events_path = stamped(resolve_path("runs/events.csv"))
+    base = events_path.name.replace(".events.csv", "").replace(".csv", "")
+    return video, events_path, events_path.with_name(base + ".summary.json")
 
 
 def to_h264(path: Path):
@@ -89,7 +131,7 @@ def main():
     line_cfgs = [parse_line_arg(s) for s in args.line] or cfg["lines"]
 
     cap = open_capture(args.source)
-    live = is_live(args.source)
+    live = is_live(args.source, cap.get(cv2.CAP_PROP_FRAME_COUNT))
     w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     src_fps = cap.get(cv2.CAP_PROP_FPS) or 0.0
     if src_fps <= 0 or src_fps > 240:
@@ -104,12 +146,13 @@ def main():
         dead_zone=ccfg["dead_zone"], count_once=ccfg["count_once"], max_track_age=ccfg["max_track_age"],
     )
 
+    # a live run cannot be repeated, so its files get the start time in their names and are never overwritten
+    video_path, events_path, summary_path = output_paths(
+        args.output, args.events, time.strftime("%Y%m%d-%H%M%S") if live else None)
     writer = None
-    if args.output:
-        Path(args.output).parent.mkdir(parents=True, exist_ok=True)
-        writer = cv2.VideoWriter(args.output, cv2.VideoWriter_fourcc(*"mp4v"), src_fps, (w, h))
-    events_path = Path(args.events or (Path(args.output).with_suffix(".events.csv") if args.output
-                                       else resolve_path("runs/events.csv")))
+    if video_path:
+        video_path.parent.mkdir(parents=True, exist_ok=True)
+        writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), src_fps, (w, h))
     events_path.parent.mkdir(parents=True, exist_ok=True)
     events_file = open(events_path, "w", newline="")
     events_csv = csv.DictWriter(events_file, fieldnames=["frame_idx", "timestamp", "track_id", "line", "direction",
@@ -125,14 +168,19 @@ def main():
             ok, frame = cap.read()
             if not ok:
                 if live and reconnects_left > 0:
+                    wait = min(2.0 ** (args.reconnects - reconnects_left), MAX_RECONNECT_WAIT)
                     reconnects_left -= 1
-                    print(f"stream dropped, reconnecting ({reconnects_left} attempts left)")
+                    print(f"stream dropped, reconnecting in {wait:.0f} s ({reconnects_left} attempts left)")
                     cap.release()
-                    time.sleep(1.0)
-                    cap = open_capture(args.source)
+                    time.sleep(wait)
+                    cap = try_open(args.source)  # if this fails, the next read fails and we try again
+                    # the tracker restarts its ids at 1, so everything remembered per id must go too
                     tracker.reset()
+                    counter.reset_tracks()
+                    crossing_boxes.clear()
                     continue
                 break
+            reconnects_left = args.reconnects  # the stream works again: next drop gets all attempts
 
             t0 = time.perf_counter()
             tracks = tracker(frame)
@@ -175,20 +223,18 @@ def main():
             cv2.destroyAllWindows()
 
     summary = {
-        "source": args.source,
+        "source": redact(args.source),
         "frames": frame_idx,
         "wall_seconds": round(time.time() - t_start, 2),
         "counts": counter.summary(),
         "totals": counter.totals(),
     }
-    summary_path = events_path.with_name(events_path.name.replace(".events.csv", "").replace(".csv", "")
-                                         + ".summary.json")
     summary_path.write_text(json.dumps(summary, indent=2))
     print(json.dumps(summary, indent=2))
     if writer is not None and args.h264:
-        to_h264(Path(args.output))
-    if args.output:
-        print(f"video -> {args.output}")
+        to_h264(video_path)
+    if video_path:
+        print(f"video -> {video_path}")
     print(f"events -> {events_path}\nsummary -> {summary_path}")
 
 
